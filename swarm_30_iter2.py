@@ -3,6 +3,14 @@ import time
 import math
 from collections import OrderedDict
 
+try:
+    from scipy.optimize import linear_sum_assignment
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_bipartite_matching
+    _HUNGARIAN_AVAILABLE = True
+except ImportError:
+    _HUNGARIAN_AVAILABLE = False
+
 
 # ============================================================
 # CONFIGURATION
@@ -62,52 +70,15 @@ MIN_DRONES_PER_SHAPE = 6
 
 # ============================================================
 # STABLE FORMATION CONTROL
-#
-# TUNED, OVERSHOOT-FREE VERSION
-# --------------------------------------------------------------
-# The old controller used three fixed distance zones (>20m,
-# 5-20m, <5m), each with its own constant gain and constant
-# speed cap. Overshoot came from the boundary between zones:
-# crossing from "approach" (cap 2.5 m/s) into "final" (cap
-# 0.8 m/s) is instantaneous in software, but the vehicle's
-# actual momentum - and its real accel limit, WPNAV_ACCEL -
-# cannot drop that fast. The drone kept carrying speed past
-# where the new, lower cap said it should already be slow,
-# so it flew through the target and had to correct back,
-# burning settle cycles every single formation.
-#
-# This version replaces the zone system with a continuous
-# stopping-distance speed ceiling:
-#
-#     max_speed(d) = sqrt(2 * a_decel * d)
-#
-# This is the fastest a vehicle can be moving at distance d
-# from the target and still be able to brake to a stop
-# exactly at the target, given a real deceleration budget
-# a_decel. Because it's continuous in d, there is no boundary
-# where the cap can drop faster than the vehicle can slow
-# down - the cap is *always* achievable given a_decel.
-#
-# a_decel must be set BELOW what the flight controller can
-# actually deliver (FC_WPNAV_ACCEL_CMSS / FC_PILOT_ACCEL_Z_CMSS
-# below), or the FC itself becomes the bottleneck that
-# overshoots. Values here are tuned to 80% (horizontal) and
-# 75% (vertical) of the real FC accel limits, which leaves
-# margin for MAVLink/GUIDED-mode command latency while still
-# using nearly all of the vehicle's real braking capability
-# (i.e. still fast, just no longer overshooting).
 # ============================================================
 
-FORMATION_TRANSIT_MAX_SPEED = 6.0   # absolute ceiling, matches WPNAV_SPEED
+FORMATION_TRANSIT_MAX_SPEED = 6.0
+FORMATION_APPROACH_MAX_SPEED = 2.5
+FORMATION_FINAL_MAX_SPEED = 0.8
 
-FORMATION_KP = 0.6                  # single proportional gain (no zone switching)
-
-FORMATION_MAX_DECEL = 1.6           # m/s^2 - 80% of WPNAV_ACCEL (2.0 m/s^2)
-FORMATION_MIN_SPEED = 0.05          # m/s - floor so the profile doesn't stall well outside tolerance
-
-VERTICAL_KP = 0.6
-VERTICAL_MAX_DECEL = 0.75           # m/s^2 - 75% of PILOT_ACCEL_Z (1.0 m/s^2)
-VERTICAL_MAX_SPEED = 1.5            # absolute vertical speed ceiling
+FORMATION_TRANSIT_KP = 0.35
+FORMATION_APPROACH_KP = 0.45
+FORMATION_FINAL_KP = 0.60
 
 FORMATION_SETTLE_TOLERANCE_M = 1.0
 RETURN_TOLERANCE_M = 1.0
@@ -147,7 +118,7 @@ FC_PILOT_ACCEL_Z_CMSS = 100
 #       TAKEOFF_ALTITUDE + i * ALTITUDE_LAYER_SPACING_M.
 # ============================================================
 
-ALTITUDE_LAYER_SPACING_M = 6.0
+ALTITUDE_LAYER_SPACING_M = 0.0
 
 
 # ============================================================
@@ -1061,21 +1032,7 @@ def _dynamic_timeout(
 
 
 # ============================================================
-# SMOOTH DISTANCE-BASED CONTROLLER (overshoot-free)
-#
-# max_speed(d) = sqrt(2 * a_decel * d) is the fastest speed
-# achievable at distance d from the target while still being
-# able to decelerate to zero exactly at the target, given a
-# real deceleration budget a_decel. Because this cap is
-# continuous in d (no zone boundaries), the vehicle is never
-# asked to be slower than its momentum allows - which is what
-# caused the old zone-based controller to overshoot at the
-# 20m and 5m zone edges.
-#
-# a_decel is tuned to a safe fraction of the flight
-# controller's real accel limits (FC_WPNAV_ACCEL_CMSS /
-# FC_PILOT_ACCEL_Z_CMSS above) so the profile never demands
-# more braking than the vehicle can actually deliver.
+# SMOOTH DISTANCE-BASED CONTROLLER
 # ============================================================
 
 def calculate_smooth_velocity(
@@ -1089,17 +1046,38 @@ def calculate_smooth_velocity(
         error_y
     )
 
-    stopping_cap = math.sqrt(
-        2 * FORMATION_MAX_DECEL * horizontal_error
-    )
+    if horizontal_error > 20.0:
 
-    max_speed = min(
-        FORMATION_TRANSIT_MAX_SPEED,
-        stopping_cap
-    )
+        kp = (
+            FORMATION_TRANSIT_KP
+        )
 
-    vx = FORMATION_KP * error_x
-    vy = FORMATION_KP * error_y
+        max_speed = (
+            FORMATION_TRANSIT_MAX_SPEED
+        )
+
+    elif horizontal_error > 5.0:
+
+        kp = (
+            FORMATION_APPROACH_KP
+        )
+
+        max_speed = (
+            FORMATION_APPROACH_MAX_SPEED
+        )
+
+    else:
+
+        kp = (
+            FORMATION_FINAL_KP
+        )
+
+        max_speed = (
+            FORMATION_FINAL_MAX_SPEED
+        )
+
+    vx = kp * error_x
+    vy = kp * error_y
 
     horizontal_speed = math.hypot(
         vx,
@@ -1110,27 +1088,7 @@ def calculate_smooth_velocity(
 
         scale = (
             max_speed /
-            max(horizontal_speed, 1e-6)
-        )
-
-        vx *= scale
-        vy *= scale
-
-    elif (
-        horizontal_speed < FORMATION_MIN_SPEED
-        and
-        horizontal_error > FORMATION_SETTLE_TOLERANCE_M * 0.3
-    ):
-
-        # Don't let the sqrt profile decay toward a near-stall
-        # while still meaningfully outside tolerance - this is
-        # what actually shortens settle time versus the old
-        # controller, since the old "final zone" gain was a flat
-        # 0.60 * error regardless of how small error had already
-        # gotten.
-        scale = (
-            FORMATION_MIN_SPEED /
-            max(horizontal_speed, 1e-6)
+            horizontal_speed
         )
 
         vx *= scale
@@ -1140,17 +1098,21 @@ def calculate_smooth_velocity(
         error_z
     )
 
-    v_stopping_cap = math.sqrt(
-        2 * VERTICAL_MAX_DECEL * vertical_error
-    )
+    if vertical_error > 5.0:
 
-    vz_limit = min(
-        VERTICAL_MAX_SPEED,
-        max(v_stopping_cap, 0.05)
-    )
+        vz_limit = 1.5
+
+    elif vertical_error > 2.0:
+
+        vz_limit = 0.8
+
+    else:
+
+        vz_limit = 0.4
 
     vz = clip(
-        VERTICAL_KP * error_z,
+        FORMATION_APPROACH_KP *
+        error_z,
         vz_limit
     )
 
@@ -3274,48 +3236,63 @@ def _shape_unit_perimeter(
 def select_active_drones(
     required_drones,
     center_x,
-    center_y
+    center_y,
+    current_positions
 ):
+    """
+    Ranks by CURRENT position, not spawn position. After the
+    first formation, drones may not be exactly back at
+    home_offset (return phase has its own tolerance/timeout),
+    so picking "nearest to center" based on stale spawn data
+    can hand a far-away drone a role that a closer, actually-
+    nearby drone should get - adding unnecessary travel time.
+    """
 
     ranked = sorted(
         range(NUM_DRONES),
         key=lambda i: math.hypot(
-            home_offset[i][0] - center_x,
-            home_offset[i][1] - center_y
+            current_positions[i]["x"] - center_x,
+            current_positions[i]["y"] - center_y
         )
     )
 
     return ranked[:required_drones]
 
 
-def assign_targets_by_angle(
+def _assign_targets_greedy(
     active_indices,
-    shape_points,
-    center_x,
-    center_y
+    world_points,
+    current_positions
 ):
+    """
+    Fallback used only if scipy is unavailable. Repeatedly picks
+    the globally-smallest remaining (drone, point) distance and
+    locks it in. Fast, and usually close to optimal, but can
+    occasionally leave one straggler pair worse off than the
+    true optimum - which is exactly what the Hungarian algorithm
+    above exists to fix.
+    """
 
-    def angle_of(x, y):
+    candidate_pairs = []
 
-        return math.atan2(
-            y - center_y,
-            x - center_x
-        )
+    for drone_i in active_indices:
 
-    drones_by_angle = sorted(
-        active_indices,
-        key=lambda i: angle_of(
-            home_offset[i][0],
-            home_offset[i][1]
-        )
-    )
+        dx0 = current_positions[drone_i]["x"]
+        dy0 = current_positions[drone_i]["y"]
 
-    points_by_angle = sorted(
-        range(len(shape_points)),
-        key=lambda idx: angle_of(
-            center_x + shape_points[idx][0],
-            center_y + shape_points[idx][1]
-        )
+        for point_idx, (px, py) in enumerate(world_points):
+
+            dist = math.hypot(
+                px - dx0,
+                py - dy0
+            )
+
+            candidate_pairs.append(
+                (dist, drone_i, point_idx)
+            )
+
+    candidate_pairs.sort(
+        key=lambda t: t[0]
     )
 
     assignment = [
@@ -3323,12 +3300,236 @@ def assign_targets_by_angle(
         for _ in range(NUM_DRONES)
     ]
 
-    for drone_i, point_idx in zip(
-        drones_by_angle,
-        points_by_angle
-    ):
+    used_drones = set()
+    used_points = set()
+
+    total_needed = len(active_indices)
+
+    for dist, drone_i, point_idx in candidate_pairs:
+
+        if drone_i in used_drones:
+            continue
+
+        if point_idx in used_points:
+            continue
 
         assignment[drone_i] = point_idx
+
+        used_drones.add(drone_i)
+        used_points.add(point_idx)
+
+        if len(used_drones) == total_needed:
+            break
+
+    return assignment
+
+
+def _bottleneck_feasible(
+    cost_matrix,
+    threshold,
+    n
+):
+    """
+    True if a perfect drone<->point matching exists using ONLY
+    pairs whose distance is <= threshold. Checked via maximum
+    bipartite matching on the "allowed" edge set.
+    """
+
+    rows = []
+    cols = []
+    data = []
+
+    for i in range(n):
+
+        for j in range(n):
+
+            if cost_matrix[i][j] <= threshold:
+
+                rows.append(i)
+                cols.append(j)
+                data.append(1)
+
+    if not rows:
+
+        return False, None
+
+    graph = csr_matrix(
+        (data, (rows, cols)),
+        shape=(n, n)
+    )
+
+    matching = maximum_bipartite_matching(
+        graph,
+        perm_type="column"
+    )
+
+    if all(m != -1 for m in matching):
+
+        return True, matching
+
+    return False, None
+
+
+def _assign_targets_bottleneck(
+    cost_matrix,
+    n
+):
+    """
+    Finds the assignment that minimizes the WORST single
+    drone-to-point distance (the bottleneck), rather than the
+    SUM of all distances. This is what actually determines
+    formation completion time: fly_to_initial_points only
+    declares success once EVERY drone's error has settled, so
+    the phase always waits on whichever single drone has the
+    longest flight - shrinking the sum doesn't help if one
+    straggler is still long. Binary searches over the sorted set
+    of pairwise distances, and at each candidate threshold checks
+    whether a perfect matching exists using only edges at or
+    below it (via bipartite matching). The smallest feasible
+    threshold's matching is the bottleneck-optimal assignment.
+    """
+
+    flat_distances = sorted(
+        {
+            cost_matrix[i][j]
+            for i in range(n)
+            for j in range(n)
+        }
+    )
+
+    lo = 0
+    hi = len(flat_distances) - 1
+
+    best_matching = None
+
+    while lo <= hi:
+
+        mid = (lo + hi) // 2
+
+        threshold = flat_distances[mid]
+
+        feasible, matching = _bottleneck_feasible(
+            cost_matrix,
+            threshold,
+            n
+        )
+
+        if feasible:
+
+            best_matching = matching
+
+            hi = mid - 1
+
+        else:
+
+            lo = mid + 1
+
+    return best_matching
+
+
+def assign_targets_by_distance(
+    active_indices,
+    shape_points,
+    center_x,
+    center_y,
+    current_positions
+):
+    """
+    Assigns each active drone to a shape point by solving the
+    BOTTLENECK ASSIGNMENT PROBLEM - the matching that minimizes
+    the WORST single drone-to-point distance in the whole
+    formation, using each drone's CURRENT position.
+
+    Why bottleneck rather than sum-minimizing (Hungarian) or
+    angle-matching: fly_to_initial_points only reports the phase
+    complete once every drone has settled within tolerance, so
+    total formation time is set entirely by whichever ONE drone
+    has to fly the farthest. A sum-of-distances-optimal (plain
+    Hungarian) assignment can still hand one drone a long
+    straggler leg as the price of shrinking everyone else's -
+    that trade is a net loss for wall-clock time even though it
+    "looks" more efficient on paper. Angle-matching around the
+    formation center is worse still, since it ignores distance
+    entirely and routinely produces long "crossing" flights on
+    asymmetric shapes.
+
+    Solved via binary search over candidate distance thresholds,
+    checking bipartite-matching feasibility at each one
+    (scipy.sparse.csgraph.maximum_bipartite_matching) - O(n^2)
+    distances, O(log n) search steps, each an O(n^2 sqrt(n))
+    matching check. Trivial at the swarm sizes here.
+
+    Falls back to a greedy nearest-distance matcher if scipy is
+    not installed on the companion computer (never to angle
+    matching).
+    """
+
+    world_points = [
+        (
+            center_x + sx,
+            center_y + sy
+        )
+        for sx, sy in shape_points
+    ]
+
+    if not _HUNGARIAN_AVAILABLE:
+
+        return _assign_targets_greedy(
+            active_indices,
+            world_points,
+            current_positions
+        )
+
+    n = len(active_indices)
+
+    cost_matrix = [
+        [0.0] * n
+        for _ in range(n)
+    ]
+
+    for row, drone_i in enumerate(active_indices):
+
+        dx0 = current_positions[drone_i]["x"]
+        dy0 = current_positions[drone_i]["y"]
+
+        for col, (px, py) in enumerate(world_points):
+
+            cost_matrix[row][col] = math.hypot(
+                px - dx0,
+                py - dy0
+            )
+
+    matching = _assign_targets_bottleneck(
+        cost_matrix,
+        n
+    )
+
+    assignment = [
+        -1
+        for _ in range(NUM_DRONES)
+    ]
+
+    if matching is None:
+
+        # Should not happen (complete bipartite graph always has
+        # a perfect matching at the max threshold) - fall back
+        # to sum-optimal Hungarian as a safety net.
+
+        row_indices, col_indices = linear_sum_assignment(
+            cost_matrix
+        )
+
+        for row, col in zip(row_indices, col_indices):
+
+            assignment[active_indices[row]] = col
+
+        return assignment
+
+    for row, col in enumerate(matching):
+
+        drone_i = active_indices[row]
+
+        assignment[drone_i] = int(col)
 
     return assignment
 
@@ -4188,7 +4389,8 @@ def run_formation(
     active_indices = select_active_drones(
         required_drones,
         center_x,
-        center_y
+        center_y,
+        positions
     )
 
     active_lookup = set(active_indices)
@@ -4198,11 +4400,12 @@ def run_formation(
         if i not in active_lookup
     ]
 
-    assignment = assign_targets_by_angle(
+    assignment = assign_targets_by_distance(
         active_indices,
         shape_points,
         center_x,
-        center_y
+        center_y,
+        positions
     )
 
     print()
