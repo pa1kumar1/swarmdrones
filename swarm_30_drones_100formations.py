@@ -110,7 +110,7 @@ FC_PILOT_ACCEL_Z_CMSS = 100
 #       TAKEOFF_ALTITUDE + i * ALTITUDE_LAYER_SPACING_M.
 # ============================================================
 
-ALTITUDE_LAYER_SPACING_M = 6.0
+ALTITUDE_LAYER_SPACING_M = 0.0
 
 
 # ============================================================
